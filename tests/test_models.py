@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from taskdistill.models import (
     TOKENIZER_PATTERNS,
     TORCH_EQUIVALENTS,
     ModelNotAvailable,
+    is_available_locally,
     resolve_model_path,
     tokenizer_path,
     torch_equivalent,
@@ -135,6 +137,50 @@ def test_is_available_locally_never_downloads(tmp_path: Path, monkeypatch: pytes
     assert not models.is_available_locally(REPO_05)  # tokenizer files only: the weights would be downloaded
     install(monkeypatch, FakeHub(tmp_path / "full", cached={"config.json", "model.safetensors", "tokenizer.json"}))
     assert models.is_available_locally(REPO_05)
+
+
+def test_every_indexed_shard_must_exist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = "model-00001-of-00002.safetensors"
+    last = "model-00002-of-00002.safetensors"
+    hub = install(monkeypatch, FakeHub(tmp_path, cached={"config.json", first, "tokenizer.json"}, network=False))
+    root = hub.snapshot(set())
+    assert not is_available_locally(REPO_05)  # partial cache, no index yet
+    index = root / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"a": first, "b": last}}))
+    assert not is_available_locally(REPO_05)
+    (root / last).touch()
+    assert not is_available_locally(REPO_05)
+    (root / last).write_bytes(b"fixture")
+    assert is_available_locally(REPO_05)
+    assert all(call.get("local_files_only") for call in hub.calls)
+
+
+@pytest.mark.parametrize("index", ["{", "[]", "{}", '{"weight_map": {}}', '{"weight_map": {"a": "../x.safetensors"}}'])
+def test_bad_shard_index_is_not_a_complete_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: str) -> None:
+    hub = install(monkeypatch, FakeHub(tmp_path, cached={"config.json", "model.safetensors", "tokenizer.json"}))
+    root = hub.snapshot(set())
+    (tmp_path / "x.safetensors").write_bytes(b"unrelated")
+    (root / "model.safetensors.index.json").write_text(index)
+    assert not is_available_locally(REPO_05)
+    with pytest.raises(ModelNotAvailable, match="missing required files"):
+        resolve_model_path(REPO_05)
+
+
+def test_tokenizer_metadata_is_not_a_tokenizer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = install(monkeypatch, FakeHub(tmp_path, cached={"config.json", "tokenizer_config.json"}, network=False))
+    assert not is_available_locally(REPO_05, allow_patterns=TOKENIZER_PATTERNS)
+    hub.cached.add("vocab.tiktoken")
+    assert is_available_locally(REPO_05, allow_patterns=TOKENIZER_PATTERNS)
+
+
+def test_explicit_file_is_not_a_model_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = install(monkeypatch, FakeHub(tmp_path))
+    path = tmp_path / "not-a-directory"
+    path.touch()
+    assert not is_available_locally(str(path))
+    with pytest.raises(ModelNotAvailable, match="directory"):
+        resolve_model_path(str(path))
+    assert hub.calls == []
 
 
 def test_torch_equivalents() -> None:

@@ -325,6 +325,8 @@ def test_wheel_contains_the_package_data_and_nothing_from_the_repository(wheel: 
         assert parts[-1] not in FORBIDDEN_NAMES, f"{name} does not belong in the wheel"
         assert not name.endswith((".pyc", ".pyo", ".sqlite", ".safetensors")), f"{name} does not belong in the wheel"
 
+    assert "taskdistill/py.typed" in names
+    assert "Typing :: Typed" in metadata.get_all("Classifier")
     assert metadata["Name"] == "taskdistill"
     assert metadata["Version"] == VERSION
     assert metadata["Requires-Python"] == ">=3.12"

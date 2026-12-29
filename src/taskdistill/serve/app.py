@@ -58,7 +58,7 @@ from taskdistill.curate.extract import InputUnparsed, extract_input
 from taskdistill.curate.normalise import normalise_output
 from taskdistill.predict import Prediction
 from taskdistill.serve.metrics import ServeMetrics
-from taskdistill.serve.worker import ModelNotReady, ModelWorker
+from taskdistill.serve.worker import ModelBusy, ModelNotReady, ModelWorker
 from taskdistill.store import Store
 from taskdistill.teacher.base import (
     BudgetExceeded,
@@ -73,6 +73,7 @@ from taskdistill.teacher.request_key import request_key
 
 log = logging.getLogger("taskdistill.serve")
 
+DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 ROUTE_HEADER = "x-taskdistill-route"
 CONFIDENCE_HEADER = "x-taskdistill-confidence"
 REASON_HEADER = "x-taskdistill-reason"
@@ -173,16 +174,28 @@ def _json_bytes(obj: Any) -> bytes:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def _reject_non_finite(constant: str) -> Any:
-    """``json.loads(..., parse_constant=...)``: NaN and the infinities are not valid JSON, so refuse them here
-    rather than let them reach :func:`~taskdistill.teacher.request_key.request_key` or the ledger later."""
-    raise ValueError(f"the number {constant} is not valid JSON")
+def _finite_number(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError("non-finite JSON number")
+    return number
 
 
-def _parse_request_body(raw: bytes) -> Any:
-    """The request body as JSON; NaN, Infinity and -Infinity (which Python's ``json`` accepts by default,
-    unlike the JSON standard) raise :class:`ValueError` like any other malformed body."""
-    return json.loads(raw, parse_constant=_reject_non_finite)
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+def _parse_request_body(raw: bytearray) -> Any:
+    """Reject ambiguous requests before a local prediction or a billable escalation."""
+    body = json.loads(
+        raw.decode("utf-8"), parse_constant=_finite_number, parse_float=_finite_number, object_pairs_hook=_unique_fields
+    )
+    if b"\\u" in raw:
+        _json_bytes(body)  # lone UTF-16 surrogates cannot round-trip to UTF-8
+    return body
 
 
 def _error_body(status: int, message: str, kind: str) -> dict[str, Any]:
@@ -286,6 +299,7 @@ class _Cascade:
         token: str | None,
         run_id: str | None,
         teacher_deadline_s: float | None = None,
+        max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
     ) -> None:
         self.spec = spec
         self.worker = worker
@@ -296,6 +310,7 @@ class _Cascade:
         self.run_id = run_id
         #: Seconds a teacher call may take up to its answer (or first streamed byte); None waits for the teacher.
         self.teacher_deadline_s = teacher_deadline_s
+        self.max_request_bytes = max_request_bytes
         self.metrics = ServeMetrics()
         self.model_id = f"taskdistill/{spec.task}"
         #: Replayed escalations cost nothing, so they are logged at a teacher cost of 0 (not the recorded cost).
@@ -353,7 +368,12 @@ class _Cascade:
 
     # the request --------------------------------------------------------------------------------
     async def handle(self, request: Request, served: _Served) -> Response:
-        raw = await request.body()
+        # Do not trust Content-Length or buffer the entire body before enforcing the cap.
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > self.max_request_bytes:
+                return self.error(served, 413, "request body too large", "invalid_request_error")
+            raw.extend(chunk)
         try:
             body: Any = _parse_request_body(raw)
         except (ValueError, RecursionError):
@@ -362,6 +382,8 @@ class _Cascade:
             return self.error(served, 400, "the request body must be a JSON object", "invalid_request_error")
         model = body.get("model")
         served.request_model = model if isinstance(model, str) else None
+        if "stream" in body and not isinstance(body["stream"], bool):
+            return self.error(served, 400, "stream must be a boolean", "invalid_request_error")
         stream = bool(body.get("stream"))
 
         prediction: Prediction | None = None
@@ -383,6 +405,8 @@ class _Cascade:
                 started = time.perf_counter()
                 try:
                     prediction = await self.worker.run(input_text)
+                except ModelBusy as exc:
+                    return self.error(served, 503, str(exc), "model_busy")
                 except ModelNotReady as exc:
                     return self.error(served, 503, str(exc), "model_not_ready")
                 waited = time.perf_counter() - started
@@ -643,6 +667,7 @@ def create_app(
     token: str | None = None,
     run_id: str | None = None,
     teacher_deadline_s: float | None = None,
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
 ) -> FastAPI:
     """Build the cascade server.
 
@@ -651,6 +676,7 @@ def create_app(
     every endpoint requires ``Authorization: Bearer <token>``. With ``teacher_deadline_s`` set, an escalation
     whose teacher has not answered (or started its passed-through stream) within that many seconds is handled
     as a teacher timeout (``student-fallback`` under ``on_teacher_error: student``).
+    Bodies over ``max_request_bytes`` return 413. A full worker queue returns 503 without calling the teacher.
     """
     _check_spec(spec)
     if math.isnan(threshold) or threshold < 0:
@@ -659,7 +685,9 @@ def create_app(
         raise ValueError("token must be a non-empty string or None")
     if teacher_deadline_s is not None and not (math.isfinite(teacher_deadline_s) and teacher_deadline_s > 0):
         raise ValueError(f"teacher_deadline_s must be a positive number of seconds or None, got {teacher_deadline_s!r}")
-    cascade = _Cascade(spec, worker, teacher, threshold, store, token, run_id, teacher_deadline_s)
+    if isinstance(max_request_bytes, bool) or not isinstance(max_request_bytes, int) or max_request_bytes < 1:
+        raise ValueError("max_request_bytes must be a positive integer")
+    cascade = _Cascade(spec, worker, teacher, threshold, store, token, run_id, teacher_deadline_s, max_request_bytes)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

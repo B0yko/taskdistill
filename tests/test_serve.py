@@ -941,6 +941,111 @@ def test_a_body_with_a_non_finite_number_is_rejected_at_parse_time(serve: Serve,
     assert row.status == 400
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"temperature":1e999,"messages":[]}',
+        b'{"messages":[],"messages":null}',
+        b'{"other":{"x":1,"x":2}}',
+        b'{"model":"\xff"}',
+        b'{"messages":[{"content":"\\ud800"}]}',
+        b'{"stream":"false"}',
+    ],
+)
+def test_invalid_input_never_reaches_a_teacher(raw: bytes, serve: Serve, store: Store) -> None:
+    teacher = FakeTeacher()
+    with serve(make_spec(), teacher) as client:
+        response = client.post("/v1/chat/completions", content=raw)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert not teacher.bodies
+    assert [r.status for r in store.iter_served("support-intents")] == [400]
+
+
+def test_request_size_limit_counts_streamed_bytes_and_logs_errors(store: Store) -> None:
+    teacher = FakeTeacher()
+    spec = make_spec()
+    raw = json.dumps(chat(SURE)).encode()
+    worker = ModelWorker(lambda: FakeBackend(answers=ANSWERS), spec=spec)
+    app = create_app(spec, worker=worker, teacher=teacher, threshold=0.8, store=store, max_request_bytes=len(raw))
+    with TestClient(app) as client:
+        assert client.post("/v1/chat/completions", content=raw).status_code == 200
+        for body in (raw + b" ", iter([raw[:1], raw[1:], b" "])):
+            response = client.post("/v1/chat/completions", content=body)
+            assert response.status_code == 413
+            assert response.headers["x-taskdistill-route"] == "error"
+        assert client.get("/healthz").status_code == 200
+    assert [r.status for r in store.iter_served(spec.task)] == [200, 413, 413]
+    assert not teacher.bodies
+
+
+def test_a_full_worker_returns_503_without_escalating_and_recovers(store: Store) -> None:
+    spec = make_spec()
+    teacher = FakeTeacher()
+    worker = ModelWorker(lambda: FakeBackend(answers=ANSWERS), spec=spec, max_pending=1)
+    app = create_app(spec, worker=worker, teacher=teacher, threshold=0.8, store=store)
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        assert release.wait(5)
+
+    with TestClient(app) as client:
+        running = worker.submit(hold)
+        try:
+            assert started.wait(5)
+            pending = worker.submit(lambda: 42)
+            response = client.post("/v1/chat/completions", json=chat(SURE))
+            assert response.status_code == 503
+            assert response.json()["error"]["type"] == "model_busy"
+            assert client.get("/healthz").status_code == 200
+        finally:
+            release.set()
+        running.result(5)
+        assert pending.result(5) == 42
+        assert client.post("/v1/chat/completions", json=chat(SURE)).status_code == 200
+    assert not worker.ready and not worker.wait_ready(0)
+    assert not teacher.bodies
+    assert [r.status for r in store.iter_served(spec.task)] == [503, 200]
+
+
+def test_stop_can_signal_a_full_queue_and_drain_accepted_work() -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        assert release.wait(5)
+
+    worker = ModelWorker(FakeBackend, spec=make_spec(), max_pending=1)
+    running = worker.submit(hold)
+    try:
+        assert started.wait(5)
+        pending = worker.submit(lambda: "accepted")
+        worker.stop(timeout=0)
+        assert not running.done()
+        with pytest.raises(ModelNotReady):
+            worker.submit(time.time)
+    finally:
+        release.set()
+    assert pending.result(5) == "accepted"
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_bad_server_limits(limit: Any, store: Store) -> None:
+    spec = make_spec()
+    with pytest.raises(ValueError, match="max_pending"):
+        ModelWorker(FakeBackend, spec=spec, max_pending=limit)
+    with pytest.raises(ValueError, match="max_request_bytes"):
+        create_app(
+            spec,
+            worker=ModelWorker(FakeBackend, spec=spec),
+            teacher=FakeTeacher(),
+            threshold=0.5,
+            store=store,
+            max_request_bytes=limit,
+        )
+
+
 def test_no_token_needed_without_one(serve: Serve) -> None:
     with serve(make_spec(), FakeTeacher()) as client:
         resp = client.post("/v1/chat/completions", json=chat(SURE), headers={"Authorization": "Bearer anything"})
@@ -1482,6 +1587,15 @@ def test_student_ms_is_the_generation_time_without_the_queue_wait(serve: Serve, 
     assert queued.total_ms is not None and queued.total_ms >= 280
     assert "taskdistill_student_latency_seconds_count 2.0" in metrics
     assert "taskdistill_student_queue_seconds_count 2.0" in metrics
+
+
+def test_stop_before_start_releases_waiters() -> None:
+    worker = ModelWorker(FakeBackend, spec=make_spec())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(worker.wait_ready, 5)
+        worker.stop()
+        assert waiter.result(2) is False
+    assert worker.status == "stopped"
 
 
 def test_worker_runs_jobs_in_order_on_its_thread() -> None:

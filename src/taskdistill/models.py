@@ -8,6 +8,7 @@ without any network call; only a missing snapshot is downloaded.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 from collections.abc import Sequence
 from pathlib import Path
@@ -50,7 +51,7 @@ TOKENIZER_PATTERNS: tuple[str, ...] = (
     "chat_template.json",
 )
 
-_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json")
+_TOKENIZER_FILES = ("tokenizer.json", "tokenizer.model", "vocab.json", "tiktoken.model")
 
 
 class ModelNotAvailable(RuntimeError):
@@ -70,16 +71,46 @@ def _wanted(name: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(name, p) for p in patterns)
 
 
+def _nonempty(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _weights_present(path: Path) -> bool:
+    index = path / "model.safetensors.index.json"
+    if not index.exists():
+        return _nonempty(path / "model.safetensors")
+    try:
+        manifest = json.loads(index.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    mapping = manifest.get("weight_map") if isinstance(manifest, dict) else None
+    if not isinstance(mapping, dict) or not mapping:
+        return False
+    # Hub snapshots use symlinks to blobs. Check names before joining the
+    # snapshot path, but follow those links when checking for empty shards.
+    shards: set[str] = set()
+    for name in mapping.values():
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".safetensors"):
+            return False
+        shards.add(name)
+    return all(_nonempty(path / name) for name in shards)
+
+
 def _is_complete(path: Path, patterns: Sequence[str]) -> bool:
     """A cached snapshot folder can exist with only some files; check the ones the patterns ask for."""
     if not path.is_dir():
         return False
-    if _wanted("config.json", patterns) and not (path / "config.json").is_file():
+    if _wanted("config.json", patterns) and not _nonempty(path / "config.json"):
         return False
-    if _wanted("model.safetensors", patterns) and not any(path.glob("*.safetensors")):
+    if _wanted("model.safetensors", patterns) and not _weights_present(path):
         return False
     wants_tokenizer = any(_wanted(name, patterns) for name in _TOKENIZER_FILES)
-    return not wants_tokenizer or any((path / name).is_file() for name in _TOKENIZER_FILES)
+    if not wants_tokenizer or any(_nonempty(path / name) for name in _TOKENIZER_FILES):
+        return True
+    return any(_nonempty(tokenizer) for tokenizer in path.glob("*.tiktoken"))
 
 
 def _cached_snapshot(repo: str, revision: str | None, patterns: Sequence[str]) -> Path | None:
@@ -119,6 +150,8 @@ def resolve_model_path(repo: str, revision: str | None = None, allow_patterns: S
     """
     local = Path(repo).expanduser()
     if local.exists():
+        if not local.is_dir():
+            raise ModelNotAvailable(f"expected a model directory, got {local}")
         return local
     patterns = tuple(allow_patterns) if allow_patterns is not None else MODEL_PATTERNS
     return _snapshot(repo, revision or KNOWN_REVISIONS.get(repo), patterns)
@@ -126,8 +159,9 @@ def resolve_model_path(repo: str, revision: str | None = None, allow_patterns: S
 
 def is_available_locally(repo: str, revision: str | None = None, allow_patterns: Sequence[str] | None = None) -> bool:
     """True when :func:`resolve_model_path` would need no download (a local path, or a complete cached snapshot)."""
-    if Path(repo).expanduser().exists():
-        return True
+    local = Path(repo).expanduser()
+    if local.exists():
+        return local.is_dir()
     patterns = tuple(allow_patterns) if allow_patterns is not None else MODEL_PATTERNS
     return _cached_snapshot(repo, revision or KNOWN_REVISIONS.get(repo), patterns) is not None
 

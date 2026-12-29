@@ -48,7 +48,7 @@ jobs:
       - run: uv run pytest -q -p no:cacheprovider
 
   generator:
-    name: Invoice generator determinism (Python 3.13)
+    name: Invoice determinism, model cache and cascade (Python 3.13)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,7 +57,12 @@ jobs:
           python-version: "3.13"
           enable-cache: true
       - run: uv sync --locked --python 3.13
-      - run: uv run --python 3.13 pytest -q -p no:cacheprovider tests/test_invoices_generator.py
+      - run: uv run --locked --python 3.13 pytest -q -p no:cacheprovider tests/test_invoices_generator.py tests/test_models.py tests/test_serve.py
+      - name: Check wheel typing marker and source distribution
+        run: |
+          uv build
+          unzip -p dist/*.whl taskdistill/py.typed >/dev/null
+          tar -tzf dist/*.tar.gz | grep '/src/taskdistill/py.typed$'
 
   macos:
     name: macOS (mlx pin, CLI, non-Metal tests)

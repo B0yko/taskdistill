@@ -1,8 +1,24 @@
+# taskdistill: local LLM distillation with a confidence threshold
+
+Which support requests can a small model answer locally, and which should
+go back to the original API? taskdistill trains on recorded examples and
+picks a threshold on validation data. **Agreement with the API is not
+accuracy against human labels.**
+
+Check the routing logic from a checkout with [uv](https://docs.astral.sh/uv/)
+and Python 3.12:
+
+```bash
+uv run --locked pytest -q tests/test_serve.py::test_confident_student_answers tests/test_serve.py::test_low_confidence_escalates_with_only_the_model_replaced
+```
+
+These tests use fake models. One request stays local and the other reaches
+the teacher. They need no API key or weights. The [training demo](#quickstart)
+downloads a base model; [Results](#results) includes the held-out invoice miss.
+
 <div align="center">
 
 <img src=".github/social-preview.png" alt="taskdistill: stop paying the API for easy requests" width="880">
-
-**Replace an expensive LLM API call on a narrow task with a small model on your Mac, and prove it with numbers.**
 
 [![CI](https://github.com/B0yko/taskdistill/actions/workflows/ci.yml/badge.svg)](https://github.com/B0yko/taskdistill/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/taskdistill?color=ff9543)](https://pypi.org/project/taskdistill/)
@@ -708,6 +724,13 @@ prints the spend by task and phase.
   tool-calling tasks, no multi-label classification. Streamed responses are forwarded but not captured. The server
   generates one request at a time (no batching) and serves one task per process. Escalations for unsupported or
   unparsable requests are returned verbatim; only low-confidence escalations are normalised.
+- **Serving limits.** The cascade accepts UTF-8 JSON with unique keys, finite numbers and a boolean `stream`
+  flag when present. Its default body limit is 4 MiB (HTTP 413). If 64 jobs are already waiting for the student,
+  another student request returns HTTP 503 with `model_busy` rather than switching to a paid API. The Python
+  entry points expose `create_app(max_request_bytes=...)` and `ModelWorker(max_pending=...)`. These limits
+  do not apply to the capture proxy or bound the number of concurrent teacher calls.
+- **Model cache.** A sharded snapshot needs its index and every listed shard. The cache check looks for
+  missing and empty files, not damaged tensor contents. Explicit local directories go straight to the backend.
 - **Evaluation limits.** The invoice test set is 600 documents from 6 layouts never seen in training, so its effective
   sample is 6 layouts; the template-cluster bootstrap intervals say how wide that makes the uncertainty. The invoices
   are synthetic and cleaner than real mail. Banking77's gold labels are noisy (Ying and Thomas, 2022, flag about 14%

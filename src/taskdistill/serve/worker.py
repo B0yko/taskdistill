@@ -33,6 +33,10 @@ class ModelNotReady(RuntimeError):
     """The student model failed to load, or the worker has been stopped."""
 
 
+class ModelBusy(RuntimeError):
+    """The worker has no capacity for another waiting job."""
+
+
 @dataclass
 class _Job:
     future: Future[Any]
@@ -45,14 +49,21 @@ class ModelWorker:
     """Runs ``loader()``, ``backend.load()``, the label trie build and every job on one thread.
 
     ``loader`` returns the (not yet loaded) backend; it is called on the worker thread by :meth:`start`.
-    A load failure is kept in :attr:`load_error` and every job then fails with :class:`ModelNotReady`.
+    A load failure is kept in :attr:`load_error` and every prediction then fails with :class:`ModelNotReady`.
+    At most ``max_pending`` jobs wait for the worker. Further submissions raise :class:`ModelBusy`.
     """
 
-    def __init__(self, loader: Callable[[], Backend], *, spec: TaskSpec, name: str = "taskdistill-model") -> None:
+    def __init__(
+        self, loader: Callable[[], Backend], *, spec: TaskSpec, name: str = "taskdistill-model", max_pending: int = 64
+    ) -> None:
+        if isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 1:
+            raise ValueError("max_pending must be a positive integer")
         self._loader = loader
         self.spec = spec
         self.name = name
-        self._jobs: queue.SimpleQueue[_Job | None] = queue.SimpleQueue()
+        # Reserve one slot for the stop sentinel, even when all waiting slots are occupied.
+        self._max_pending = max_pending
+        self._jobs: queue.Queue[_Job | None] = queue.Queue(maxsize=max_pending + 1)
         self._lock = threading.Lock()
         self._loaded = threading.Event()
         self._thread: threading.Thread | None = None
@@ -84,7 +95,9 @@ class ModelWorker:
             self._stopped = True
             thread = self._thread
             if thread is not None:
-                self._jobs.put(None)
+                self._jobs.put_nowait(None)
+            else:
+                self._loaded.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
 
@@ -95,7 +108,7 @@ class ModelWorker:
 
     @property
     def ready(self) -> bool:
-        return self._loaded.is_set() and self.load_error is None and self.backend is not None
+        return not self._stopped and self._loaded.is_set() and self.load_error is None and self.backend is not None
 
     @property
     def status(self) -> WorkerStatus:
@@ -117,7 +130,11 @@ class ModelWorker:
         future: Future[T] = Future()
         with self._lock:
             self._start_locked()
-            self._jobs.put(_Job(future, fn, args, kwargs))
+            # Producers share _lock. Only the worker can shrink the queue between
+            # this check and put_nowait, so submission never blocks the event loop.
+            if self._jobs.qsize() >= self._max_pending:
+                raise ModelBusy("the student queue is full")
+            self._jobs.put_nowait(_Job(future, fn, args, kwargs))
         return future
 
     def predict_now(self, input_text: str) -> Prediction:
